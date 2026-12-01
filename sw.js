@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'mytext-v2';
+const CACHE = 'mytext-v3';
 const ASSETS = [
   './',
   './index.html',

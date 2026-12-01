@@ -165,15 +165,31 @@ function lineStartOf(v, pos) {
   return v.lastIndexOf('\n', pos - 1) + 1;
 }
 
-function moveVertical(el, dir) {
+function logicalDest(el, dir) {
+  const v = el.value, s = el.selectionStart;
+  const ls = lineStartOf(v, s);
+  const col = s - ls;
+  if (dir < 0) {
+    if (ls === 0) return 0;
+    const prevEnd = ls - 1; // 直前の改行位置
+    const prevStart = lineStartOf(v, prevEnd);
+    return Math.min(prevStart + col, prevEnd);
+  }
+  let le = v.indexOf('\n', s);
+  if (le === -1) le = v.length;
+  if (le >= v.length) return v.length;
+  const nextStart = le + 1;
+  let nextEnd = v.indexOf('\n', nextStart);
+  if (nextEnd === -1) nextEnd = v.length;
+  return Math.min(nextStart + col, nextEnd);
+}
+
+function visualDest(el, dir) {
+  // 表示行（折り返しを含む見えている行）での移動先を求める。
+  // テキストエリアと同じ書式・同じ幅の不可視ミラー要素で、各位置の表示上の行(top)と横位置(left)を測る。
+  // 行の高さの計算はせず、測った top の大小比較だけで隣の行を求める（小数行高でもずれない）。
   const v = el.value;
   const caret = el.selectionStart;
-  if (el === titleEl) { // 1行入力では文頭/文末へ
-    setCaret(el, dir < 0 ? 0 : v.length);
-    return;
-  }
-  // 表示行（折り返しを含む見えている行）で移動する。
-  // テキストエリアと同じ書式・同じ幅の不可視ミラー要素で、各位置の表示上の行と横位置を測る。
   const cs = getComputedStyle(el);
   const mirror = document.createElement('div');
   ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textIndent',
@@ -189,47 +205,59 @@ function moveVertical(el, dir) {
   const span = document.createElement('span');
   span.textContent = '\u200b';
   document.body.appendChild(mirror);
-  const measure = (pos) => {
-    mirror.textContent = '';
-    mirror.appendChild(document.createTextNode(v.slice(0, pos)));
-    mirror.appendChild(span);
-    mirror.appendChild(document.createTextNode(v.slice(pos)));
-    return { top: span.offsetTop, left: span.offsetLeft };
-  };
-  mirror.textContent = 'X';
-  const h1 = mirror.clientHeight;
-  mirror.textContent = 'X\nX';
-  const lh = mirror.clientHeight - h1; // 1行の高さ
-  const cur = measure(caret);
-  const targetTop = cur.top + dir * lh;
-  let dest;
-  if (targetTop < 0) {
-    dest = 0;
-  } else if (targetTop > measure(v.length).top) {
-    dest = v.length;
-  } else {
-    // 目的の行に含まれる位置の範囲 [rowStart, rowEnd] を二分探索で求める
-    let lo = 0, hi = v.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (measure(mid).top < targetTop) lo = mid + 1; else hi = mid;
+  try {
+    const measure = (pos) => {
+      mirror.textContent = '';
+      mirror.appendChild(document.createTextNode(v.slice(0, pos)));
+      mirror.appendChild(span);
+      mirror.appendChild(document.createTextNode(v.slice(pos)));
+      return { top: span.offsetTop, left: span.offsetLeft };
+    };
+    // top は位置に対して単調（下がることはない）ので二分探索できる
+    const firstGreater = (top, from, to) => {
+      let lo = from, hi = to, ans = to + 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (measure(mid).top > top) { ans = mid; hi = mid - 1; } else { lo = mid + 1; }
+      }
+      return ans;
+    };
+    const closestInRow = (rowStart, rowEnd, targetLeft) => {
+      let best = rowStart, bestDiff = Infinity;
+      for (let p = rowStart; p <= rowEnd; p++) {
+        const d = Math.abs(measure(p).left - targetLeft);
+        if (d < bestDiff) { bestDiff = d; best = p; }
+      }
+      return best;
+    };
+    const cur = measure(caret);
+    if (dir > 0) {
+      const rowStart = firstGreater(cur.top, caret, v.length);
+      if (rowStart > v.length) return v.length; // 最終行なら文末へ
+      const rowTop = measure(rowStart).top;
+      const rowEnd = firstGreater(rowTop, rowStart, v.length) - 1;
+      return closestInRow(rowStart, rowEnd, cur.left);
+    } else {
+      const rowEnd = firstGreater(cur.top - 1, 0, caret) - 1;
+      if (rowEnd < 0) return 0; // 先頭行なら文頭へ
+      const rowTop = measure(rowEnd).top;
+      const rowStart = firstGreater(rowTop - 1, 0, rowEnd);
+      return closestInRow(rowStart, rowEnd, cur.left);
     }
-    const rowStart = lo;
-    lo = rowStart; hi = v.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (measure(mid).top <= targetTop) lo = mid + 1; else hi = mid;
-    }
-    const rowEnd = lo - 1;
-    // その行の中で、いまの横位置に最も近い位置を選ぶ
-    let best = rowStart, bestDiff = Infinity;
-    for (let p = rowStart; p <= rowEnd; p++) {
-      const d = Math.abs(measure(p).left - cur.left);
-      if (d < bestDiff) { bestDiff = d; best = p; }
-    }
-    dest = best;
+  } finally {
+    document.body.removeChild(mirror);
   }
-  document.body.removeChild(mirror);
+}
+
+function moveVertical(el, dir) {
+  const caret = el.selectionStart;
+  if (el === titleEl) { // 1行入力では文頭/文末へ
+    setCaret(el, dir < 0 ? 0 : el.value.length);
+    return;
+  }
+  let dest = null;
+  try { dest = visualDest(el, dir); } catch (e) { dest = null; }
+  if (dest === null || dest === caret) dest = logicalDest(el, dir); // 失敗時は論理行に落とす
   setCaret(el, dest);
 }
 
