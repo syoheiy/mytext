@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyText</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#c62828">
+<link rel="icon" href="icons/icon-192.png">
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    color: #222;
+    background: #fff;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid #ddd;
+  }
+  header .name { font-size: 18px; font-weight: 600; }
+  #capsBadge {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: #eee;
+    color: #888;
+  }
+  #capsBadge.on { background: #c62828; color: #fff; }
+  #capsBadge.held { background: #555; color: #fff; }
+  header .spacer { flex: 1; }
+  header label { font-size: 13px; display: flex; align-items: center; gap: 4px; }
+  #title {
+    font: inherit;
+    font-size: 16px;
+    border: none;
+    border-bottom: 1px solid #ddd;
+    padding: 10px 12px;
+    outline: none;
+  }
+  #body {
+    font: inherit;
+    font-size: 16px;
+    line-height: 1.6;
+    border: none;
+    padding: 10px 12px;
+    outline: none;
+    resize: none;
+    flex: 1;
+  }
+  .buttons { display: flex; gap: 8px; padding: 10px 12px; }
+  .buttons button {
+    font: inherit;
+    flex: 1;
+    padding: 10px;
+    border: 1px solid #bbb;
+    border-radius: 6px;
+    background: #f7f7f7;
+    cursor: pointer;
+  }
+  .buttons button.primary { background: #c62828; border-color: #c62828; color: #fff; }
+  .help { font-size: 11px; color: #888; padding: 0 12px 10px; }
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    background: rgba(0,0,0,.85);
+    color: #fff;
+    font-size: 13px;
+    padding: 8px 14px;
+    border-radius: 6px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .2s;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <span class="name">MyText</span>
+  <span id="capsBadge">CAPS</span>
+  <span class="spacer"></span>
+  <label><input type="checkbox" id="swap" checked> Ctrl⇔Caps 入れ替え</label>
+</header>
+<input id="title" type="text" placeholder="タイトル" autocomplete="off">
+<textarea id="body" placeholder="本文"></textarea>
+<div class="buttons">
+  <button id="share" class="primary">送る</button>
+  <button id="clear">クリア</button>
+</div>
+<div class="help">Ctrl+D 右 / Ctrl+S 左 / Ctrl+E 上 / Ctrl+X 下 / Ctrl+K 行頭 / Ctrl+O 行末 / Ctrl+H 削除 / Ctrl+M 改行 / Ctrl+↑ 文頭 / Ctrl+↓ 文末（Ctrl+A 全選択、Ctrl+C コピー、Ctrl+V 貼り付けも対応）</div>
+<div id="toast"></div>
+<script>
+'use strict';
+const titleEl = document.getElementById('title');
+const bodyEl = document.getElementById('body');
+const swapEl = document.getElementById('swap');
+const capsBadge = document.getElementById('capsBadge');
+const toastEl = document.getElementById('toast');
+const STORE_KEY = 'mytext-web-v1';
+
+let capsHeld = false;    // Caps Lockキーを押している間 true（Ctrlとして扱う）
+let virtualCaps = false; // Ctrlキーのトグルで入る CAPS 状態
+
+function save() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify({
+      t: titleEl.value, b: bodyEl.value, swap: swapEl.checked
+    }));
+  } catch (e) { /* 保存できない環境では何もしない */ }
+}
+
+function load() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
+    if (d) {
+      titleEl.value = d.t || '';
+      bodyEl.value = d.b || '';
+      swapEl.checked = d.swap !== false;
+    }
+  } catch (e) { /* 初回は空 */ }
+}
+
+let toastTimer = null;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2000);
+}
+
+function updateBadge() {
+  capsBadge.className = virtualCaps ? 'on' : (capsHeld ? 'held' : '');
+  capsBadge.id = 'capsBadge';
+}
+
+// ---- テキスト操作 ----
+function setCaret(el, pos) {
+  el.setSelectionRange(pos, pos);
+}
+
+function insertText(el, text) {
+  const s = el.selectionStart, e = el.selectionEnd;
+  if (typeof el.setRangeText === 'function') {
+    el.setRangeText(text, s, e, 'end');
+  } else {
+    el.value = el.value.slice(0, s) + text + el.value.slice(e);
+    setCaret(el, s + text.length);
+  }
+  save();
+}
+
+function lineStartOf(v, pos) {
+  if (pos <= 0) return 0;
+  return v.lastIndexOf('\n', pos - 1) + 1;
+}
+
+function moveVertical(el, dir) {
+  const v = el.value, s = el.selectionStart;
+  const ls = lineStartOf(v, s);
+  const col = s - ls;
+  if (dir < 0) {
+    if (ls === 0) { setCaret(el, 0); return; }
+    const prevEnd = ls - 1; // 直前の改行位置
+    const prevStart = lineStartOf(v, prevEnd);
+    setCaret(el, Math.min(prevStart + col, prevEnd));
+  } else {
+    let le = v.indexOf('\n', s);
+    if (le === -1) le = v.length;
+    if (le >= v.length) { setCaret(el, v.length); return; }
+    const nextStart = le + 1;
+    let nextEnd = v.indexOf('\n', nextStart);
+    if (nextEnd === -1) nextEnd = v.length;
+    setCaret(el, Math.min(nextStart + col, nextEnd));
+  }
+}
+
+function perform(el, action) {
+  const v = el.value;
+  const s = el.selectionStart, e = el.selectionEnd;
+  switch (action) {
+    case 'right': {
+      const n = (s !== e) ? e : Math.min(v.length, e + 1);
+      setCaret(el, n);
+      break;
+    }
+    case 'left': {
+      const p = (s !== e) ? s : Math.max(0, s - 1);
+      setCaret(el, p);
+      break;
+    }
+    case 'up': moveVertical(el, -1); break;
+    case 'down': moveVertical(el, +1); break;
+    case 'linestart': setCaret(el, lineStartOf(v, s)); break;
+    case 'lineend': {
+      let le = v.indexOf('\n', s);
+      if (le === -1) le = v.length;
+      setCaret(el, le);
+      break;
+    }
+    case 'backspace': {
+      if (s !== e) {
+        insertText(el, '');
+      } else if (s > 0) {
+        let start = s - 1;
+        const c = v.charCodeAt(s - 1);
+        if (c >= 0xDC00 && c <= 0xDFFF && s >= 2) start = s - 2; // サロゲートペア
+        el.setRangeText('', start, s, 'end');
+        save();
+      }
+      break;
+    }
+    case 'newline': {
+      if (el === titleEl) { bodyEl.focus(); }
+      else { insertText(el, '\n'); }
+      break;
+    }
+    case 'selectall': el.setSelectionRange(0, v.length); break;
+    case 'copy': {
+      try { document.execCommand('copy'); } catch (err) { /* 選択範囲のコピーに失敗 */ }
+      break;
+    }
+    case 'paste': {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText()
+          .then(t => { if (t) insertText(el, t); })
+          .catch(() => toast('貼り付けできませんでした'));
+      } else {
+        toast('このブラウザでは貼り付けに対応していません');
+      }
+      break;
+    }
+  }
+}
+
+const KEYMAP = {
+  d: 'right', s: 'left', e: 'up', x: 'down', h: 'backspace',
+  k: 'linestart', o: 'lineend', m: 'newline',
+  a: 'selectall', c: 'copy', v: 'paste'
+};
+
+function onKeyDown(ev) {
+  const el = ev.target;
+  if (el !== titleEl && el !== bodyEl) return;
+  if (ev.isComposing || ev.key === 'Process') return; // IME変換中は干渉しない
+  const swap = swapEl.checked;
+
+  if (swap && ev.key === 'CapsLock') {
+    capsHeld = true;
+    updateBadge();
+    ev.preventDefault();
+    return;
+  }
+  if (swap && ev.key === 'Control') {
+    if (!ev.repeat) {
+      virtualCaps = !virtualCaps;
+      updateBadge();
+    }
+    ev.preventDefault();
+    return;
+  }
+
+  const ctrl = ev.ctrlKey || (swap && capsHeld);
+  if (ctrl) {
+    if (ev.key === 'ArrowUp') { ev.preventDefault(); setCaret(el, 0); return; }
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); setCaret(el, el.value.length); return; }
+    const action = KEYMAP[(ev.key || '').toLowerCase()];
+    if (action) { ev.preventDefault(); perform(el, action); return; }
+    if (swap && capsHeld) { ev.preventDefault(); } // Caps経由の不明な組み合わせは飲み込む
+    return;
+  }
+
+  // 大文字・小文字の正規化：OSのCaps状態とアプリ内のCAPS状態が食い違うときだけ介入する
+  if (swap && ev.key && ev.key.length === 1 && /[a-zA-Z]/.test(ev.key)
+      && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    const osCaps = ev.getModifierState ? ev.getModifierState('CapsLock') : false;
+    if (osCaps !== virtualCaps) {
+      ev.preventDefault();
+      insertText(el, virtualCaps ? ev.key.toUpperCase() : ev.key.toLowerCase());
+    }
+  }
+}
+
+function onKeyUp(ev) {
+  if (ev.key === 'CapsLock') {
+    capsHeld = false;
+    updateBadge();
+  }
+}
+
+titleEl.addEventListener('keydown', onKeyDown);
+bodyEl.addEventListener('keydown', onKeyDown);
+titleEl.addEventListener('keyup', onKeyUp);
+bodyEl.addEventListener('keyup', onKeyUp);
+window.addEventListener('blur', () => { capsHeld = false; updateBadge(); });
+
+titleEl.addEventListener('input', save);
+bodyEl.addEventListener('input', save);
+swapEl.addEventListener('change', () => {
+  if (!swapEl.checked) { capsHeld = false; virtualCaps = false; updateBadge(); }
+  save();
+});
+
+document.getElementById('share').addEventListener('click', async () => {
+  const title = titleEl.value;
+  const body = bodyEl.value;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: title || 'MyText', text: body || title });
+    } catch (e) { /* キャンセル時は何もしない */ }
+  } else if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText((title ? title + '\n' : '') + body);
+      toast('共有が使えないため、コピーしました');
+    } catch (e) {
+      toast('共有できませんでした');
+    }
+  } else {
+    toast('このブラウザでは共有に対応していません');
+  }
+});
+
+document.getElementById('clear').addEventListener('click', () => {
+  if (!confirm('入力内容を消去しますか？')) return;
+  titleEl.value = '';
+  bodyEl.value = '';
+  save();
+  bodyEl.focus();
+});
+
+load();
+updateBadge();
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(() => { /* file://等では登録できない */ });
+  });
+}
+</script>
+</body>
+</html>
