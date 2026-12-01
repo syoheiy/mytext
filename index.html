@@ -166,23 +166,71 @@ function lineStartOf(v, pos) {
 }
 
 function moveVertical(el, dir) {
-  const v = el.value, s = el.selectionStart;
-  const ls = lineStartOf(v, s);
-  const col = s - ls;
-  if (dir < 0) {
-    if (ls === 0) { setCaret(el, 0); return; }
-    const prevEnd = ls - 1; // 直前の改行位置
-    const prevStart = lineStartOf(v, prevEnd);
-    setCaret(el, Math.min(prevStart + col, prevEnd));
-  } else {
-    let le = v.indexOf('\n', s);
-    if (le === -1) le = v.length;
-    if (le >= v.length) { setCaret(el, v.length); return; }
-    const nextStart = le + 1;
-    let nextEnd = v.indexOf('\n', nextStart);
-    if (nextEnd === -1) nextEnd = v.length;
-    setCaret(el, Math.min(nextStart + col, nextEnd));
+  const v = el.value;
+  const caret = el.selectionStart;
+  if (el === titleEl) { // 1行入力では文頭/文末へ
+    setCaret(el, dir < 0 ? 0 : v.length);
+    return;
   }
+  // 表示行（折り返しを含む見えている行）で移動する。
+  // テキストエリアと同じ書式・同じ幅の不可視ミラー要素で、各位置の表示上の行と横位置を測る。
+  const cs = getComputedStyle(el);
+  const mirror = document.createElement('div');
+  ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'textIndent',
+   'lineHeight', 'whiteSpace', 'overflowWrap', 'wordBreak',
+   'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+   'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'boxSizing']
+    .forEach(p => { mirror.style[p] = cs[p]; });
+  mirror.style.position = 'absolute';
+  mirror.style.visibility = 'hidden';
+  mirror.style.left = '-9999px';
+  mirror.style.top = '0';
+  mirror.style.width = el.clientWidth + 'px';
+  const span = document.createElement('span');
+  span.textContent = '\u200b';
+  document.body.appendChild(mirror);
+  const measure = (pos) => {
+    mirror.textContent = '';
+    mirror.appendChild(document.createTextNode(v.slice(0, pos)));
+    mirror.appendChild(span);
+    mirror.appendChild(document.createTextNode(v.slice(pos)));
+    return { top: span.offsetTop, left: span.offsetLeft };
+  };
+  mirror.textContent = 'X';
+  const h1 = mirror.clientHeight;
+  mirror.textContent = 'X\nX';
+  const lh = mirror.clientHeight - h1; // 1行の高さ
+  const cur = measure(caret);
+  const targetTop = cur.top + dir * lh;
+  let dest;
+  if (targetTop < 0) {
+    dest = 0;
+  } else if (targetTop > measure(v.length).top) {
+    dest = v.length;
+  } else {
+    // 目的の行に含まれる位置の範囲 [rowStart, rowEnd] を二分探索で求める
+    let lo = 0, hi = v.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (measure(mid).top < targetTop) lo = mid + 1; else hi = mid;
+    }
+    const rowStart = lo;
+    lo = rowStart; hi = v.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (measure(mid).top <= targetTop) lo = mid + 1; else hi = mid;
+    }
+    const rowEnd = lo - 1;
+    // その行の中で、いまの横位置に最も近い位置を選ぶ
+    let best = rowStart, bestDiff = Infinity;
+    for (let p = rowStart; p <= rowEnd; p++) {
+      const d = Math.abs(measure(p).left - cur.left);
+      if (d < bestDiff) { bestDiff = d; best = p; }
+    }
+    dest = best;
+  }
+  document.body.removeChild(mirror);
+  setCaret(el, dest);
 }
 
 function perform(el, action) {
